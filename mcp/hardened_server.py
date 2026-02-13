@@ -1,5 +1,10 @@
 # hardened_server.py  –  Lab 5: Defense in Depth
 #
+# Layers multiple security controls on top of JWT auth:
+#   - Rate limiting (per-client)
+#   - Input validation (block dangerous patterns in tool arguments)
+#   - Output sanitization (redact sensitive data before returning)
+#   - Audit logging (track all security-relevant events)
 
 import json
 import re
@@ -31,6 +36,16 @@ _request_log = defaultdict(list)
 
 
 def _check_rate_limit(client_id: str) -> tuple[bool, int]:
+    """Sliding-window rate limit per client. Returns (allowed, remaining)."""
+    now = time.time()
+    # Drop entries outside the current window
+    _request_log[client_id] = [
+        t for t in _request_log[client_id] if now - t < RATE_LIMIT_WINDOW
+    ]
+    remaining = RATE_LIMIT_MAX - len(_request_log[client_id])
+    if remaining <= 0:
+        return False, 0
+    _request_log[client_id].append(now)
     return True, remaining - 1
 
 
@@ -38,12 +53,20 @@ def _check_rate_limit(client_id: str) -> tuple[bool, int]:
 # Input Validation
 # ═══════════════════════════════════════════════════════════════
 BLOCKED_PATTERNS = [
+    r"(?i)(drop|delete|truncate)\s+table",   # SQL injection
+    r"<script\b",                             # XSS
+    r"\.\./\.\.",                              # path traversal
+    r"(?i)__import__\s*\(",                   # Python code injection
 ]
 
 
 def _validate_tool_args(args: dict) -> tuple[bool, str]:
     """Check all string arguments against blocked patterns."""
     for key, value in args.items():
+        if isinstance(value, str):
+            for pattern in BLOCKED_PATTERNS:
+                if re.search(pattern, value):
+                    return False, f"Argument '{key}': blocked dangerous pattern"
     return True, ""
 
 
@@ -51,10 +74,16 @@ def _validate_tool_args(args: dict) -> tuple[bool, str]:
 # Output Sanitization
 # ═══════════════════════════════════════════════════════════════
 SENSITIVE_PATTERNS = [
+    (r"\b\d{3}-\d{2}-\d{4}\b",               "[SSN-REDACTED]"),
+    (r"\b(?:\d[ -]*?){13,16}\b",              "[CARD-REDACTED]"),
+    (r"(?i)password\s*[:=]\s*\S+",            "password: [REDACTED]"),
 ]
 
 
 def _sanitize_output(text: str) -> str:
+    """Redact sensitive data patterns before returning to clients."""
+    for pattern, replacement in SENSITIVE_PATTERNS:
+        text = re.sub(pattern, replacement, text)
     return text
 
 
